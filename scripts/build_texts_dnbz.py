@@ -1,13 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-build_texts_dnbz.py v0.3（2026-09-12）— 『大日本仏教全書』用の組立スクリプト
+build_texts_dnbz.py v0.7（2026-09-12）— 『大日本仏教全書』用の組立スクリプト
 restore_reading_order_dnbz.py の出力（work/<pid>.json）と IIIF Manifest（manifests/<pid>.json）から、
 texts/（文献単位、頁マーカー付き）・catalog 行・notes を生成する。
 
 使い方：
   python3 build_texts_dnbz.py <pid表.csv> <work/> <manifests/> <出力ディレクトリ> [pid ...]
-  pid を省略すると work/ にある全冊を処理する。出力ディレクトリに texts/・notes/・catalog.csv を書く
+  pid を省略すると work/ にある全冊を処理する。
+  頁↔コマ変換の定数 c を冊の途中で切り替える必要がある冊（底本の通し頁が重複・欠落する冊）は、
+  pid表と同じフォルダの page_offset_overrides.tsv（列：pid, from_koma, c。from_koma 以降に c を適用）で指定する。
+  巻範囲チャットは notes/c_switch_candidates.tsv（柱頁の投票が変わるコマ）を見て判断し、この表に記入する。
+  スキャンの重複コマ（同じ見開きが2コマに入っているもの）は、同じフォルダの duplicate_koma.tsv
+  （列：pid, koma, same_as）で指定すると texts/ からその koma の本文を省略する（raw層は無加工のまま。
+  頁マーカーは残し「重複コマにつき本文省略」と記す）。候補は notes/duplicate_koma_candidates.tsv
+  （隣接コマの本文類似度 0.9 以上）に自動で出す。
+  Manifest の頁範囲に入らない頁は、柱が一致する隣接文献（一致しなければ直後の文献）に付け、gigi に記す。
+  巻範囲チャットが人手で加える要確認注記は、同じフォルダの manual_notes.tsv（列：pid, koma_side, issue）に
+  書くと gigi に取り込まれる（rebuild.sh で再現するため、gigi_list.tsv を直接編集しない）。
+  第1・2巻（表組）の「表組み・行順乱れ」の注記は自動で gigi に出す。出力ディレクトリに texts/・notes/・catalog.csv を書く
   （既存の catalog.csv があれば同じ pid の行を置き換えて追記する）。
 
 方式（統括文書 sagyo_tokatsu_dnbz v1 第2・5章）
@@ -19,6 +30,9 @@ texts/（文献単位、頁マーカー付き）・catalog 行・notes を生成
   - text_type：第1・2巻=表組、第151〜160巻=図像、他は仮名率（仮名字数／漢字字数）0.2以上を和文〔機械判定〕、未満を漢文
   - 幻覚行の検出：算用数字・%・英字を含む行（全文献）、6字以上の片仮名連続を含む行（漢文文献のみ）を
     notes/hallucination_lines.tsv に出す
+  - Manifest に structures（目次）のない冊：冊全体を1文献（v<冊>_001）として収録し、題名は NDL 巻次表記
+    （「第N巻 」を除いたもの。無ければ柱の最頻値）、頁マーカーの通し頁は「—」。柱の文献名の変化を
+    notes/hashira_runs.tsv に出し、異なる柱が複数あれば gigi に「複数文献の可能性」を記す（機械で分割はしない）
 標準ライブラリのみ。
 """
 import csv
@@ -68,7 +82,7 @@ def parse_manifest(path):
         lab = s.get('label', '')
         cv = s.get('canvases', [])
         k = int(cv[0].rsplit('/', 1)[1]) if cv else None
-        mm = re.match(r'(.*?)/(\d+)p(?:〜(\d+)p)?$', lab)
+        mm = re.match(r'(.*?)/(\d+)p?(?:〜(\d+)p?)?$', lab)  # label 書式は「/1p〜68p」「/1〜68p」「/1〜248」の3型
         if mm:
             works.append({'title': re.sub(r'^[一（\(]\s*[）\)]?\s*', '', mm.group(1).strip()) or mm.group(1).strip(), 'p1': int(mm.group(2)),
                           'p2': int(mm.group(3) or mm.group(2)), 'canvas': k, 'label': lab})
@@ -76,6 +90,78 @@ def parse_manifest(path):
             others.append({'title': lab, 'canvas': k})
     works.sort(key=lambda w: (w['p1'], w['p2']))
     return m.get('label', ''), n_canvas, works, others
+
+
+def load_overrides(pidtable_path):
+    path = os.path.join(os.path.dirname(os.path.abspath(pidtable_path)), 'page_offset_overrides.tsv')
+    ov = defaultdict(list)
+    if os.path.exists(path):
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            rd = csv.DictReader(f, delimiter='\t')
+            for r in rd:
+                ov[r['pid'].strip()].append((int(r['from_koma']), int(r['c'])))
+    for k in ov:
+        ov[k].sort()
+    return ov
+
+
+def load_manual_notes(pidtable_path):
+    path = os.path.join(os.path.dirname(os.path.abspath(pidtable_path)), 'manual_notes.tsv')
+    mn = defaultdict(list)
+    if os.path.exists(path):
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f, delimiter='\t'):
+                mn[r['pid'].strip()].append((r.get('koma_side', '').strip(), r['issue'].strip()))
+    return mn
+
+
+def load_duplicates(pidtable_path):
+    path = os.path.join(os.path.dirname(os.path.abspath(pidtable_path)), 'duplicate_koma.tsv')
+    dup = defaultdict(dict)
+    if os.path.exists(path):
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f, delimiter='\t'):
+                dup[r['pid'].strip()][int(r['koma'])] = int(r['same_as'])
+    return dup
+
+
+def duplicate_candidates(pid, vcode, frames, notes):
+    """隣接コマの本文（両頁連結・漢字のみ・先頭1500字）の類似度が 0.9 以上なら候補に出す。"""
+    prev = None
+    for fr in frames:
+        t = norm_kanji(''.join(fr['pages']['r']['lines'] + fr['pages']['l']['lines']))[:1500]
+        if prev is not None and len(t) >= 200 and len(prev[1]) >= 200:
+            r = difflib.SequenceMatcher(None, prev[1], t, autojunk=False).ratio()
+            if r >= 0.9:
+                notes['dup_cand'].append((pid, vcode, fr['koma'], prev[0], '%.3f' % r))
+        prev = (fr['koma'], t)
+
+
+def c_at(koma, c_default, overrides):
+    c = c_default
+    for fk, cc in overrides:
+        if koma >= fk:
+            c = cc
+    return c
+
+
+def votes_by_koma(frames, works):
+    """コマごとの c の投票（柱頁×文献開始頁）。切替候補の検出用。"""
+    out = []
+    for fr in frames:
+        v = Counter()
+        for side in ('r', 'l'):
+            for pn in fr['pages'][side]['pagenum']:
+                n = kansuji_to_int(pn)
+                if n is None or n <= 0 or n > 600:
+                    continue
+                for w in works:
+                    tp = w['p1'] + n - 1
+                    if w['p1'] <= tp <= w['p2']:
+                        v[tp - 2 * fr['koma'] - (1 if side == 'l' else 0)] += 1
+        if v:
+            out.append((fr['koma'], v.most_common(1)[0][0], dict(v)))
+    return out
 
 
 def fit_offset(frames, works):
@@ -130,7 +216,8 @@ def vol_code(volstr):
     return n, 'v%03d' % n
 
 
-def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes):
+def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, overrides=(), dups=None, manual=()):
+    dups = dups or {}
     r = json.load(open(os.path.join(workdir, pid + '.json'), encoding='utf-8'))
     frames = sorted(r['frames'], key=lambda f: f['koma'])
     label, n_canvas, works, others = parse_manifest(os.path.join(manidir, pid + '.json'))
@@ -146,20 +233,63 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes):
     else:
         text_type_vol = None
 
+    duplicate_candidates(pid, vcode, frames, notes)
+    if text_type_vol == '表組':
+        notes['gigi'].append((pid, vcode, '', '表組み・行順乱れ（仏教書籍目録＝表組み。書名・巻数・撰者が別ブロックになり行順が乱れる。統括文書2.10）'))
+    for ks, issue in manual:
+        notes['gigi'].append((pid, vcode, ks, issue))
+    for k, sa in sorted(dups.items()):
+        notes['gigi'].append((pid, vcode, '%dr' % k, 'duplicate_koma：コマ%d はコマ%d と同一見開き（スキャン重複）につき texts/ では本文を省略' % (k, sa)))
+    if not works:
+        return build_volume_nostructures(pid, pidrow, frames, label, n_canvas, voln, vcode, volname, text_type_vol,
+                                         outdir, catalog_rows, notes, dups)
     c, cnt, tot = fit_offset(frames, works)
     if c is None:
         c = -8  # 既定値（パイロットの最頻値）。要確認に落とす
         notes['gigi'].append((pid, vcode, '', '柱の頁番号が取れず c を推定できない（既定値 -8 を使用）'))
-    match = sum(1 for w in works if w['canvas'] is not None and koma_of(w['p1'], c)[0] == w['canvas'])
-    rate = match / len(works) if works else 0.0
+    def koma_p(tp):
+        # 切替表を考慮した頁→コマ変換：候補コマのうち、その区間の c で tp を再現するものを採る
+        k, side = koma_of(tp, c)
+        for fk, cc in overrides:
+            k2, side2 = koma_of(tp, cc)
+            if k2 >= fk:
+                k, side = k2, side2
+        return k, side
+    exact = sum(1 for w in works if w['canvas'] is not None and koma_p(w['p1'])[0] == w['canvas'])
+    near = sum(1 for w in works if w['canvas'] is not None and abs(koma_p(w['p1'])[0] - w['canvas']) <= 1)
+    match = exact
+    rate = near / len(works) if works else 0.0
     if works and rate < 0.9:
-        notes['gigi'].append((pid, vcode, '', 'Manifest 開始canvas との一致率 %.2f（c=%d）' % (rate, c)))
+        notes['gigi'].append((pid, vcode, '', 'Manifest 開始canvas との一致率（±1コマ許容）%.2f、完全一致 %d/%d（c=%d）' % (rate, exact, len(works), c)))
+    elif works and exact < len(works):
+        notes['gigi'].append((pid, vcode, '', 'Manifest 開始canvas が ±1 コマずれる文献 %d 件（柱頁による c=%d を優先。要確認にはしない）' % (near - exact, c)))
+    # c の切替候補（柱頁の投票がコマの途中で変わる箇所）
+    vb = []
+    for koma, cm, v in votes_by_koma(frames, works):
+        v2 = {k: n for k, n in v.items() if abs(k - c) <= 6}   # 冊の既定 c から ±6 以内の投票だけを見る
+        if v2:
+            vb.append((koma, max(v2, key=v2.get), v2))
+    # 連続する4コマ以上で最頻 c が同じ区間（run）だけを採り、run 同士の境で c が変わる箇所を候補にする
+    runs = []
+    for koma, cm, v in vb:
+        if runs and runs[-1][0] == cm:
+            runs[-1][2] = koma
+            runs[-1][3] += 1
+        else:
+            runs.append([cm, koma, koma, 1])
+    stable = [r for r in runs if r[3] >= 4]
+    for a, b in zip(stable, stable[1:]):
+        if a[0] != b[0]:
+            notes['c_switch'].append((pid, vcode, b[1], a[0], b[0], 'コマ%d–%d c=%d（%d投票）→ コマ%d–%d c=%d（%d投票）' % (a[1], a[2], a[0], a[3], b[1], b[2], b[0], b[3])))
+    if overrides:
+        for fk, cc in overrides:
+            notes['gigi'].append((pid, vcode, '%dr' % fk, 'page_offset_overrides：コマ%d以降 c=%d を適用（スキャンの重複コマ等でコマ番号と通し頁の対応が変わるため）' % (fk, cc)))
 
     # 頁→文献の割り当て
     pages = []  # (koma, side, 通p, page-dict)
     for fr in frames:
         for side in ('r', 'l'):
-            tp = 2 * fr['koma'] + c + (1 if side == 'l' else 0)
+            tp = 2 * fr['koma'] + c_at(fr['koma'], c, overrides) + (1 if side == 'l' else 0)
             pages.append((fr['koma'], side, tp, fr['pages'][side]))
     first_p = works[0]['p1'] if works else 10 ** 9
     last_p = works[-1]['p2'] if works else -1
@@ -177,8 +307,27 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes):
             continue
         here = [i for i, w in enumerate(works) if w['p1'] <= tp <= w['p2']]
         if not here:
-            work_pages['gap'].append((koma, side, tp, lines, p, ''))
-            notes['gigi'].append((pid, vcode, '%d%s' % (koma, side), '通し頁 %d がどの文献の範囲にも入らない' % tp))
+            prevw = [i for i, w in enumerate(works) if w['p2'] < tp]
+            nextw = [i for i, w in enumerate(works) if w['p1'] > tp]
+            cand = ([prevw[-1]] if prevw else []) + ([nextw[0]] if nextw else [])
+            hs = ' '.join(p['hashira'])
+            pick = None
+            best = 0.0
+            for i in cand:
+                sim = title_sim(hs, works[i]['title']) if hs else 0.0
+                if sim >= 0.6 and sim > best:
+                    best, pick = sim, i
+            if pick is None:
+                pick = nextw[0] if nextw else (prevw[-1] if prevw else None)
+                why = '直後の文献に付けた' if nextw else '直前の文献に付けた'
+            else:
+                why = '柱「%s」が一致する隣接文献に付けた' % hs
+            if pick is None:
+                work_pages['gap'].append((koma, side, tp, lines, p, ''))
+                notes['gigi'].append((pid, vcode, '%d%s' % (koma, side), '通し頁 %d がどの文献の範囲にも入らず、隣接文献もない' % tp))
+                continue
+            work_pages[pick].append((koma, side, tp, lines, p, 'orphan'))
+            notes['gigi'].append((pid, vcode, '%d%s' % (koma, side), '通し頁 %d が Manifest のどの文献範囲にも入らない：%s（%s）' % (tp, why, works[pick]['title'])))
             continue
         if len(here) == 1:
             work_pages[here[0]].append((koma, side, tp, lines, p, ''))
@@ -223,7 +372,7 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes):
             out.append('# 大日本仏教全書 %s [%s] %s' % (volname, fid, title))
             out.append('# 底本：仏書刊行会編『大日本仏教全書』%s（1912–22）通し頁%d–%d｜NDLデジタルコレクション pid %s コマ%s–%s'
                        % (volname, w['p1'], w['p2'], pid,
-                          '%d%s' % koma_of(w['p1'], c), '%d%s' % koma_of(w['p2'], c)))
+                          '%d%s' % koma_p(w['p1']), '%d%s' % koma_p(w['p2'])))
         else:
             out.append('# 大日本仏教全書 %s [%s] %s' % (volname, fid, title))
             out.append('# 底本：仏書刊行会編『大日本仏教全書』%s（1912–22）｜NDLデジタルコレクション pid %s' % (volname, pid))
@@ -235,7 +384,10 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes):
                 hashira_all[h] += 1
             if w:
                 inner = tp - w['p1'] + 1
-                marker = '【%s コマ%03d%s 通p.%d｜%sp.%d' % (vcode, koma, '右' if side == 'r' else '左', tp, title, inner)
+                if flag == 'orphan' or inner < 1:
+                    marker = '【%s コマ%03d%s 通p.%d｜%sp.—' % (vcode, koma, '右' if side == 'r' else '左', tp, title)
+                else:
+                    marker = '【%s コマ%03d%s 通p.%d｜%sp.%d' % (vcode, koma, '右' if side == 'r' else '左', tp, title, inner)
             else:
                 marker = '【%s コマ%03d%s 通p.%d' % (vcode, koma, '右' if side == 'r' else '左', tp)
             if pagenum:
@@ -248,6 +400,12 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes):
             elif flag == 'split':
                 marker += ' 同頁別文献あり(見出しで分割)'
                 shared = shared or 'split'
+            elif flag == 'orphan':
+                marker += ' Manifest範囲外(隣接文献に付与)'
+            if koma in dups:
+                marker += ' 重複コマ(コマ%dと同一見開き)につき本文省略' % dups[koma]
+                out.append(marker + '】')
+                continue
             marker += '】'
             out.append(marker)
             if p.get('band_method') == 'prior':
@@ -287,7 +445,7 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes):
             'n_pages': len(pl), 'n_lines': n_lines, 'n_cjk_chars': n_cjk, 'n_geta': n_geta, 'n_warichu_blocks': n_wari,
             'band_prior_pages': prior, 'band_check_pages': check, 'same_page_flag': shared,
             'proof_status': 'unproofed', 'ndlocr_fetched': FETCH_DATE,
-            'manifest_canvas_match': ('' if not w else ('yes' if (w['canvas'] is not None and koma_of(w['p1'], c)[0] == w['canvas']) else 'no')),
+            'manifest_canvas_match': ('' if not w else ('yes' if (w['canvas'] is not None and koma_p(w['p1'])[0] == w['canvas']) else ('off-by-1' if (w['canvas'] is not None and abs(koma_p(w['p1'])[0] - w['canvas']) <= 1) else 'no'))),
             'note': '', 'source': 'NDLOCR',
         }
         if key == 'front':
@@ -311,8 +469,116 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes):
             notes['geta'].append((pid, vcode, koma, side, tp, g))
         if p.get('band_method') in ('prior', 'check', 'single'):
             notes['band'].append((pid, vcode, koma, side, p.get('band_method'), p['n_main'], p['n_warichu']))
+    hashira_runs(pid, vcode, frames, notes)
     notes['vol_summary'].append((pid, vcode, label, n_koma, n_canvas, len(works), c, cnt, tot, match, '%.3f' % rate))
     return c, rate
+
+
+def hashira_runs(pid, vcode, frames, notes):
+    """柱の文献名（正規化）が変わる箇所を notes/hashira_runs.tsv に出す。戻り値は (正規化柱, 頁数) の一覧。"""
+    runs = []
+    prev = None
+    for fr in frames:
+        for side in ('r', 'l'):
+            p = fr['pages'][side]
+            h = ' '.join(p['hashira'])
+            hn = re.sub(r'[上中下卷巻第一二三四五六七八九十〇]+$', '', norm_kanji(h))
+            if not hn:
+                continue
+            if prev is not None and (hn == prev[0] or title_sim(hn, prev[0]) >= 0.7):
+                prev[3] += 1
+                continue
+            prev = [hn, h, '%d%s' % (fr['koma'], side), 1]
+            runs.append(prev)
+    for hn, h, start, n in runs:
+        notes['hashira_runs'].append((pid, vcode, start, h, n))
+    return runs
+
+
+def build_volume_nostructures(pid, pidrow, frames, label, n_canvas, voln, vcode, volname, text_type_vol,
+                              outdir, catalog_rows, notes, dups=None):
+    dups = dups or {}
+    """Manifest に structures のない冊：冊全体を1文献として収録する（統括文書 3.4 特殊ケース）。"""
+    n_koma = len(frames)
+    title = re.sub(r'^第\d+巻\s*', '', unicodedata.normalize('NFKC', pidrow['巻次表記(NDL)'])).strip()
+    hashira_all = Counter()
+    for fr in frames:
+        for side in ('r', 'l'):
+            for h in fr['pages'][side]['hashira']:
+                hashira_all[h] += 1
+    if not title or re.fullmatch(r'\d+', title):
+        title = (hashira_all.most_common(1)[0][0] if hashira_all else '') + '〔柱の最頻値。Manifest目次なし〕'
+    runs = hashira_runs(pid, vcode, frames, notes)
+    distinct = [r for r in runs if r[3] >= 4]
+    names = Counter(r[0] for r in distinct)
+    notes['gigi'].append((pid, vcode, '', 'Manifest に目次（structures）なし：冊全体を1文献 %s_001 として収録。'
+                          '文献単位の分割は冊目次OCR（コマ3〜5）と柱で要確認' % vcode))
+    if len(names) > 1:
+        notes['gigi'].append((pid, vcode, '', '柱の文献名が複数（%s）：複数文献の可能性' % '／'.join(list(names)[:8])))
+    os.makedirs(os.path.join(outdir, 'texts'), exist_ok=True)
+    fid = '%s_001' % vcode
+    fname = 'texts/%s.txt' % fid
+    out = ['# 大日本仏教全書 %s [%s] %s' % (volname, fid, title),
+           '# 底本：仏書刊行会編『大日本仏教全書』%s（1912–22）冊全体｜NDLデジタルコレクション pid %s（Manifest に目次データなし。文献単位の分割は未実施）' % (volname, pid),
+           '# 本文：NDLOCR（次世代デジタルライブラリー、%s取得）未校正。凡例はREADME.mdを参照' % FETCH_DATE]
+    n_lines = n_cjk = n_geta = n_wari = prior = check = 0
+    cand = []
+    alltext = []
+    for fr in frames:
+        for side in ('r', 'l'):
+            p = fr['pages'][side]
+            koma = fr['koma']
+            marker = '【%s コマ%03d%s 通p.—' % (vcode, koma, '右' if side == 'r' else '左')
+            if p['pagenum']:
+                marker += ' 柱頁:%s' % ' '.join(p['pagenum'])
+            if p['hashira']:
+                marker += ' 柱:%s' % ' '.join(p['hashira'])
+            if koma in dups:
+                out.append(marker + ' 重複コマ(コマ%dと同一見開き)につき本文省略】' % dups[koma])
+                continue
+            out.append(marker + '】')
+            if p.get('band_method') == 'prior':
+                prior += 1
+            if p.get('band_method') == 'check':
+                check += 1
+            if not p['lines']:
+                out.append('〔本文なし（NDLOCR出力なし）〕')
+            for l in p['lines']:
+                out.append(l)
+                n_lines += 1
+                n_cjk += sum(1 for ch in l if CJK.match(ch))
+                n_geta += l.count('〓')
+                n_wari += l.count('（')
+                cand.append((koma, side, l))
+                alltext.append(l)
+            g = sum(l.count('〓') for l in p['lines'])
+            if g:
+                notes['geta'].append((pid, vcode, koma, side, '', g))
+            if p.get('band_method') in ('prior', 'check', 'single'):
+                notes['band'].append((pid, vcode, koma, side, p.get('band_method'), p['n_main'], p['n_warichu']))
+            notes['page_map'].append((pid, vcode, koma, side, '', fid, ' '.join(p['hashira']), ' '.join(p['pagenum']), p.get('band_method') or ''))
+    with open(os.path.join(outdir, fname), 'w', encoding='utf-8', newline='\n') as f:
+        f.write('\n'.join(out) + '\n')
+    txt = ''.join(alltext)
+    kana_ratio = len(KANA.findall(txt)) / max(n_cjk, 1)
+    tt = text_type_vol or ('漢文' if kana_ratio < 0.2 else '和文〔仮名率による機械判定〕')
+    for koma, side, l in cand:
+        if HALLU_NUM.search(l) or (tt == '漢文' and HALLU_KATA.search(l)):
+            notes['hallu'].append((pid, vcode, fid, '%d%s' % (koma, side), l[:60]))
+    catalog_rows.append({
+        'id': fid, 'file': fname, 'vol': volname, 'ndl_pid': pid, 'seq': 1, 'kind': 'work', 'title': title,
+        'title_as_printed': hashira_all.most_common(1)[0][0] if hashira_all else '', 'author_as_printed': '',
+        'work_id': '', 'part': '', 'bu': '', 'sect': '', 'era': '', 'range': '', 'text_type': tt,
+        'kana_ratio': '%.3f' % kana_ratio, 'taisho_no': '', 'page_start': '', 'page_end': '',
+        'koma_start': '%dr' % frames[0]['koma'], 'koma_end': '%dl' % frames[-1]['koma'], 'n_pages': 2 * n_koma,
+        'n_lines': n_lines, 'n_cjk_chars': n_cjk, 'n_geta': n_geta, 'n_warichu_blocks': n_wari,
+        'band_prior_pages': prior, 'band_check_pages': check, 'same_page_flag': '', 'proof_status': 'unproofed',
+        'ndlocr_fetched': FETCH_DATE, 'manifest_canvas_match': '',
+        'note': 'Manifest に目次データなし。冊全体を1文献として収録（文献単位の分割は要確認）', 'source': 'NDLOCR'})
+    if n_koma != n_canvas:
+        notes['missing_koma'].append((pid, vcode, n_koma, n_canvas, 'コマ数と Manifest の canvas 数が食い違う'))
+    notes['vol_summary'].append((pid, vcode, label, n_koma, n_canvas, 0, '', '', '', '', ''))
+    return None, 0.0
 
 
 CATALOG_COLS = ['id', 'file', 'vol', 'ndl_pid', 'seq', 'kind', 'title', 'title_as_printed', 'author_as_printed',
@@ -329,6 +595,9 @@ NOTE_FILES = {
     'hallu': ('hallucination_lines.tsv', ['pid', 'vol', 'file', 'koma_side', 'line_head']),
     'gigi': ('gigi_list.tsv', ['pid', 'vol', 'koma_side', 'issue']),
     'missing_koma': ('missing_koma.tsv', ['pid', 'vol', 'n_koma_files', 'n_canvas', 'issue']),
+    'dup_cand': ('duplicate_koma_candidates.tsv', ['pid', 'vol', 'koma', 'same_as_candidate', 'similarity']),
+    'c_switch': ('c_switch_candidates.tsv', ['pid', 'vol', 'koma', 'c_before', 'c_after', 'evidence']),
+    'hashira_runs': ('hashira_runs.tsv', ['pid', 'vol', 'start_koma_side', 'hashira', 'n_pages']),
     'vol_summary': ('vol_summary.tsv', ['pid', 'vol', 'manifest_label', 'n_koma', 'n_canvas', 'n_works', 'c', 'c_votes', 'c_votes_total', 'canvas_match', 'match_rate']),
 }
 
@@ -340,14 +609,20 @@ def main():
     pidtable, workdir, manidir, outdir = sys.argv[1:5]
     pids = sys.argv[5:] or sorted(f[:-5] for f in os.listdir(workdir) if f.endswith('.json'))
     tbl = load_pid_table(pidtable)
+    overrides = load_overrides(pidtable)
+    dups = load_duplicates(pidtable)
+    manual = load_manual_notes(pidtable)
     notes = defaultdict(list)
     catalog_rows = []
     for pid in pids:
         if pid not in tbl:
             print('pid表にない pid:', pid, file=sys.stderr)
             continue
-        c, rate = build_volume(pid, tbl[pid], workdir, manidir, outdir, catalog_rows, notes)
-        print('%s %s c=%d canvas一致率=%.3f' % (pid, tbl[pid]['巻'], c, rate))
+        c, rate = build_volume(pid, tbl[pid], workdir, manidir, outdir, catalog_rows, notes, overrides.get(pid, ()), dups.get(pid, {}), manual.get(pid, ()))
+        if c is None:
+            print('%s %s Manifest目次なし：冊全体を1文献として収録' % (pid, tbl[pid]['巻']))
+        else:
+            print('%s %s c=%d canvas一致率=%.3f' % (pid, tbl[pid]['巻'], c, rate))
     # catalog（既存行の置換）
     cpath = os.path.join(outdir, 'catalog.csv')
     old = []
