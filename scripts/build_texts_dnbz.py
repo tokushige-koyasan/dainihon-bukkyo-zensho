@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-build_texts_dnbz.py v0.7（2026-09-12）— 『大日本仏教全書』用の組立スクリプト
+build_texts_dnbz.py v0.8（2026-09-12）— 『大日本仏教全書』用の組立スクリプト
 restore_reading_order_dnbz.py の出力（work/<pid>.json）と IIIF Manifest（manifests/<pid>.json）から、
 texts/（文献単位、頁マーカー付き）・catalog 行・notes を生成する。
 
@@ -18,7 +18,11 @@ texts/（文献単位、頁マーカー付き）・catalog 行・notes を生成
   Manifest の頁範囲に入らない頁は、柱が一致する隣接文献（一致しなければ直後の文献）に付け、gigi に記す。
   巻範囲チャットが人手で加える要確認注記は、同じフォルダの manual_notes.tsv（列：pid, koma_side, issue）に
   書くと gigi に取り込まれる（rebuild.sh で再現するため、gigi_list.tsv を直接編集しない）。
-  第1・2巻（表組）の「表組み・行順乱れ」の注記は自動で gigi に出す。出力ディレクトリに texts/・notes/・catalog.csv を書く
+  第1・2巻（表組）の「表組み・行順乱れ」の注記は自動で gigi に出す。
+  Manifest の目次データの欠落・誤りは、同じフォルダの manifest_overrides.tsv（列：pid, action, title, p1, p2, canvas, note）
+  で補正する。action は ignore_all（その冊の structures を無視して 2.4b の冊全体1文献扱いにする）／add（文献を追加。
+  title・p1・p2・canvas を与える）／set_range（title が最も似た既存文献の p1・p2 を上書き。空欄は変えない）。
+  補正した文献は catalog の note に「Manifest 補正：…」と記し、gigi にも出す。出力ディレクトリに texts/・notes/・catalog.csv を書く
   （既存の catalog.csv があれば同じ pid の行を置き換えて追記する）。
 
 方式（統括文書 sagyo_tokatsu_dnbz v1 第2・5章）
@@ -82,7 +86,7 @@ def parse_manifest(path):
         lab = s.get('label', '')
         cv = s.get('canvases', [])
         k = int(cv[0].rsplit('/', 1)[1]) if cv else None
-        mm = re.match(r'(.*?)/(\d+)p?(?:〜(\d+)p?)?$', lab)  # label 書式は「/1p〜68p」「/1〜68p」「/1〜248」の3型
+        mm = re.match(r'(.*?)/(\d+)p?(?:[〜～](\d+)p?)?$', lab)  # label 書式は「/1p〜68p」「/1〜68p」「/1〜248」「/1p～194p」の4型
         if mm:
             works.append({'title': re.sub(r'^[一（\(]\s*[）\)]?\s*', '', mm.group(1).strip()) or mm.group(1).strip(), 'p1': int(mm.group(2)),
                           'p2': int(mm.group(3) or mm.group(2)), 'canvas': k, 'label': lab})
@@ -103,6 +107,48 @@ def load_overrides(pidtable_path):
     for k in ov:
         ov[k].sort()
     return ov
+
+
+def load_manifest_overrides(pidtable_path):
+    path = os.path.join(os.path.dirname(os.path.abspath(pidtable_path)), 'manifest_overrides.tsv')
+    ov = defaultdict(list)
+    if os.path.exists(path):
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f, delimiter='\t'):
+                ov[r['pid'].strip()].append({k: (v or '').strip() for k, v in r.items()})
+    return ov
+
+
+def apply_manifest_overrides(works, ovs, pid, vcode, notes):
+    """manifest_overrides.tsv を適用。戻り値は (works, ignore_all)。"""
+    for o in ovs:
+        act = o.get('action', '')
+        if act == 'ignore_all':
+            notes['gigi'].append((pid, vcode, '', 'Manifest 補正：structures を無視（%s）' % o.get('note', '')))
+            return [], True
+        if act == 'add':
+            w = {'title': o['title'], 'p1': int(o['p1']), 'p2': int(o['p2'] or o['p1']),
+                 'canvas': int(o['canvas']) if o.get('canvas') else None, 'label': '', 'fix': 'Manifest 補正：追加（%s）' % o.get('note', '')}
+            works.append(w)
+            notes['gigi'].append((pid, vcode, '', 'Manifest 補正：文献「%s」%d–%dp を追加（%s）' % (w['title'], w['p1'], w['p2'], o.get('note', ''))))
+        elif act == 'set_range':
+            if not works:
+                continue
+            w = max(works, key=lambda x: title_sim(x['title'], o['title']))
+            if title_sim(w['title'], o['title']) < 0.5:
+                notes['gigi'].append((pid, vcode, '', 'Manifest 補正：set_range の title「%s」に該当する文献がない' % o['title']))
+                continue
+            old = (w['p1'], w['p2'])
+            if o.get('p1'):
+                w['p1'] = int(o['p1'])
+            if o.get('p2'):
+                w['p2'] = int(o['p2'])
+            if o.get('canvas'):
+                w['canvas'] = int(o['canvas'])
+            w['fix'] = 'Manifest 補正：頁範囲 %d–%d → %d–%d（%s）' % (old[0], old[1], w['p1'], w['p2'], o.get('note', ''))
+            notes['gigi'].append((pid, vcode, '', '文献「%s」の %s' % (w['title'], w['fix'])))
+    works.sort(key=lambda w: (w['p1'], w['p2']))
+    return works, False
 
 
 def load_manual_notes(pidtable_path):
@@ -216,12 +262,14 @@ def vol_code(volstr):
     return n, 'v%03d' % n
 
 
-def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, overrides=(), dups=None, manual=()):
+def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, overrides=(), dups=None, manual=(), movs=()):
     dups = dups or {}
     r = json.load(open(os.path.join(workdir, pid + '.json'), encoding='utf-8'))
     frames = sorted(r['frames'], key=lambda f: f['koma'])
     label, n_canvas, works, others = parse_manifest(os.path.join(manidir, pid + '.json'))
     voln, vcode = vol_code(pidrow['巻'])
+    if movs:
+        works, _ignore = apply_manifest_overrides(works, movs, pid, vcode, notes)
     volname = '第%d巻' % voln
     n_koma = len(frames)
     if n_koma != n_canvas:
@@ -258,10 +306,11 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, ove
     exact = sum(1 for w in works if w['canvas'] is not None and koma_p(w['p1'])[0] == w['canvas'])
     near = sum(1 for w in works if w['canvas'] is not None and abs(koma_p(w['p1'])[0] - w['canvas']) <= 1)
     match = exact
-    rate = near / len(works) if works else 0.0
-    if works and rate < 0.9:
-        notes['gigi'].append((pid, vcode, '', 'Manifest 開始canvas との一致率（±1コマ許容）%.2f、完全一致 %d/%d（c=%d）' % (rate, exact, len(works), c)))
-    elif works and exact < len(works):
+    n_cv = sum(1 for w in works if w['canvas'] is not None)   # canvas のある文献だけを分母にする（add で追加した文献は除く）
+    rate = near / n_cv if n_cv else 1.0
+    if n_cv and rate < 0.9:
+        notes['gigi'].append((pid, vcode, '', 'Manifest 開始canvas との一致率（±1コマ許容）%.2f、完全一致 %d/%d（c=%d）' % (rate, exact, n_cv, c)))
+    elif n_cv and exact < n_cv:
         notes['gigi'].append((pid, vcode, '', 'Manifest 開始canvas が ±1 コマずれる文献 %d 件（柱頁による c=%d を優先。要確認にはしない）' % (near - exact, c)))
     # c の切替候補（柱頁の投票がコマの途中で変わる箇所）
     vb = []
@@ -448,6 +497,8 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, ove
             'manifest_canvas_match': ('' if not w else ('yes' if (w['canvas'] is not None and koma_p(w['p1'])[0] == w['canvas']) else ('off-by-1' if (w['canvas'] is not None and abs(koma_p(w['p1'])[0] - w['canvas']) <= 1) else 'no'))),
             'note': '', 'source': 'NDLOCR',
         }
+        if w and w.get('fix'):
+            row['note'] = w['fix']
         if key == 'front':
             row['note'] = '本文の前にある頁（扉・目次等。OCR誤認識が多い）'
         if key == 'back':
@@ -612,13 +663,14 @@ def main():
     overrides = load_overrides(pidtable)
     dups = load_duplicates(pidtable)
     manual = load_manual_notes(pidtable)
+    movs = load_manifest_overrides(pidtable)
     notes = defaultdict(list)
     catalog_rows = []
     for pid in pids:
         if pid not in tbl:
             print('pid表にない pid:', pid, file=sys.stderr)
             continue
-        c, rate = build_volume(pid, tbl[pid], workdir, manidir, outdir, catalog_rows, notes, overrides.get(pid, ()), dups.get(pid, {}), manual.get(pid, ()))
+        c, rate = build_volume(pid, tbl[pid], workdir, manidir, outdir, catalog_rows, notes, overrides.get(pid, ()), dups.get(pid, {}), manual.get(pid, ()), movs.get(pid, ()))
         if c is None:
             print('%s %s Manifest目次なし：冊全体を1文献として収録' % (pid, tbl[pid]['巻']))
         else:
