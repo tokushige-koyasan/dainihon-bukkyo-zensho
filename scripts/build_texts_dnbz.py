@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-build_texts_dnbz.py v0.8（2026-09-12）— 『大日本仏教全書』用の組立スクリプト
+build_texts_dnbz.py v0.9（2026-12-11）— 『大日本仏教全書』用の組立スクリプト
 restore_reading_order_dnbz.py の出力（work/<pid>.json）と IIIF Manifest（manifests/<pid>.json）から、
 texts/（文献単位、頁マーカー付き）・catalog 行・notes を生成する。
 
@@ -24,6 +24,9 @@ texts/（文献単位、頁マーカー付き）・catalog 行・notes を生成
   title・p1・p2・canvas を与える）／set_range（title が最も似た既存文献の p1・p2 を上書き。空欄は変えない）。
   補正した文献は catalog の note に「Manifest 補正：…」と記し、gigi にも出す。出力ディレクトリに texts/・notes/・catalog.csv を書く
   （既存の catalog.csv があれば同じ pid の行を置き換えて追記する）。
+  catalog の author_as_printed は、同じフォルダの author_as_printed.tsv（底本の画像で確かめた撰者の表。列：id, source, value,
+  catalog_value, ndl_pid, koma, position, checked_on, ocr, ocr_text, note）の catalog_value の欄の値を、id の一致する行に入れる
+  （欄が空の行と、表に無い id は空欄のまま。表が無ければ全行が空欄）。v0.9 で加えた処理で、texts/・notes/ とほかの列は v0.8 と変わらない。
 
 方式（統括文書 sagyo_tokatsu_dnbz v1 第2・5章）
   - 文献の一次典拠＝Manifest の structures（label「文献名/開始p〜終了p」、canvases[0]＝開始コマ）
@@ -169,6 +172,20 @@ def load_duplicates(pidtable_path):
             for r in csv.DictReader(f, delimiter='\t'):
                 dup[r['pid'].strip()][int(r['koma'])] = int(r['same_as'])
     return dup
+
+
+AUTHORS = {}   # id → catalog の author_as_printed に入れる値（main で author_as_printed.tsv から読む）
+
+
+def load_authors(pidtable_path):
+    path = os.path.join(os.path.dirname(os.path.abspath(pidtable_path)), 'author_as_printed.tsv')
+    au = {}
+    if os.path.exists(path):
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f, delimiter='\t', quoting=csv.QUOTE_NONE):
+                if r['catalog_value']:
+                    au[r['id'].strip()] = r['catalog_value']
+    return au
 
 
 def duplicate_candidates(pid, vcode, frames, notes):
@@ -487,7 +504,7 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, ove
             'id': fid, 'file': fname, 'vol': volname, 'ndl_pid': pid, 'seq': seq,
             'kind': 'front' if key == 'front' else ('back' if key == 'back' else 'work'),
             'title': title, 'title_as_printed': hashira_all.most_common(1)[0][0] if hashira_all else '',
-            'author_as_printed': '', 'work_id': '', 'part': '', 'bu': '', 'sect': '', 'era': '', 'range': '',
+            'author_as_printed': AUTHORS.get(fid, ''), 'work_id': '', 'part': '', 'bu': '', 'sect': '', 'era': '', 'range': '',
             'text_type': tt, 'kana_ratio': '%.3f' % kana_ratio, 'taisho_no': '',
             'page_start': w['p1'] if w else (pl[0][2] if pl else ''), 'page_end': w['p2'] if w else (pl[-1][2] if pl else ''),
             'koma_start': ('%d%s' % (pl[0][0], pl[0][1])) if pl else '', 'koma_end': ('%d%s' % (pl[-1][0], pl[-1][1])) if pl else '',
@@ -618,7 +635,7 @@ def build_volume_nostructures(pid, pidrow, frames, label, n_canvas, voln, vcode,
             notes['hallu'].append((pid, vcode, fid, '%d%s' % (koma, side), l[:60]))
     catalog_rows.append({
         'id': fid, 'file': fname, 'vol': volname, 'ndl_pid': pid, 'seq': 1, 'kind': 'work', 'title': title,
-        'title_as_printed': hashira_all.most_common(1)[0][0] if hashira_all else '', 'author_as_printed': '',
+        'title_as_printed': hashira_all.most_common(1)[0][0] if hashira_all else '', 'author_as_printed': AUTHORS.get(fid, ''),
         'work_id': '', 'part': '', 'bu': '', 'sect': '', 'era': '', 'range': '', 'text_type': tt,
         'kana_ratio': '%.3f' % kana_ratio, 'taisho_no': '', 'page_start': '', 'page_end': '',
         'koma_start': '%dr' % frames[0]['koma'], 'koma_end': '%dl' % frames[-1]['koma'], 'n_pages': 2 * n_koma,
@@ -664,6 +681,7 @@ def main():
     dups = load_duplicates(pidtable)
     manual = load_manual_notes(pidtable)
     movs = load_manifest_overrides(pidtable)
+    AUTHORS.update(load_authors(pidtable))
     notes = defaultdict(list)
     catalog_rows = []
     for pid in pids:
