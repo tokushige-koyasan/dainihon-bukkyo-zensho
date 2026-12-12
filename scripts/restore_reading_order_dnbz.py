@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-restore_reading_order_dnbz.py v0.3（2026-09-12、大日本仏教全書用。kukai-texts の restore_reading_order.py を上下二段組に対応させたもの）
+restore_reading_order_dnbz.py v0.4（2026-12-12、大日本仏教全書用。kukai-texts の restore_reading_order.py を上下二段組に対応させたもの）
 NDLOCR（次世代デジタルライブラリー）の文字ブロック座標（.json）から
 縦組・見開き・上下二段組の読み順を復元し、頁ごとの本文・割注・頭注・柱・頁番号に分離する。
 
@@ -12,7 +12,11 @@ NDLOCR（次世代デジタルライブラリー）の文字ブロック座標�
   kunten   : 幅 < 0.42M の小ブロック（返り点・送り仮名・記号の断片）→ 本文から除外
   hashira  : 本文領域の外側（小口側の余白）にある幅 < 0.8M のブロック → 柱（書名・巻次）
   pagenum  : 柱と同じ位置にあり内容が漢数字・算用数字のみ → 頁番号
-  headnote : 本文上端より上（欄外上部）にあるブロック → 頭注（校異など）
+  headnote : 本文上端より上（欄外上部）にあるブロック → 頭注（校異など。この全書では、ほとんどが頁の上の算用数字＝冊内の頁）
+             本文上端は、その頁の本文幅のブロックのうち、高さが最大の半分以上あるものの上端。ただし、それが冊の通常の上端
+             （本文幅のブロックが8以上ある頁の本文上端の、冊での中央値）より 1.0M を超えて低い頁では、冊の通常の上端を使う
+             （上下二段の頁で、上段が短い行だけのとき、上段の行が頭注になるのを防ぐ。v0.4 で加えた規則）。
+             その頁でも、算用数字だけのブロックは、冊の通常の上端から 1.5M までにあれば、頁の本文上端による判定のままにする
   warichu  : 幅 0.42M〜0.72M で本文領域内 → 割注（右行→左行の順に読み、（　）で囲む）
   main     : 幅 ≥ 0.72M → 本文の1行（1列）
 読み順：右頁→左頁。頁内は上段→下段（上下二段組。段境は頁ごとに検出し、検出できない頁は冊の中央値で代用、
@@ -29,6 +33,10 @@ from collections import defaultdict
 
 KANSUJI = '〇○一二三四五六七八九十百千'
 NUM_RE = re.compile(r'^[〇○一二三四五六七八九十百千0-9０-９\s]+$')
+ARABIC_RE = re.compile(r'^[0-9０-９\s]+$')
+TOP_SHIFT = 1.0      # 頁の本文上端が、冊の通常の上端よりこの値×M を超えて低い頁では、冊の通常の上端を使う
+TOP_NUM_ZONE = 1.5   # 冊の通常の上端からこの値×M までにある算用数字だけのブロックは、頭注の判定を v0.3 のままにする
+TOP_MIN_BLOCKS = 8   # 冊の通常の上端を求めるときに使う頁の条件（本文幅のブロックの数）
 
 
 def kansuji_to_int(s):
@@ -138,8 +146,19 @@ def find_split(blocks, W, Mvol):
     return (g[0] + g[1]) / 2
 
 
-def classify_page(blocks, W, side, Mvol):
-    """1頁分のブロックを分類する。side は 'r' / 'l'。"""
+def page_top(blocks, M):
+    """頁の本文上端（本文幅のブロックのうち、高さが最大の半分以上あるものの上端）と、本文幅のブロックの数。"""
+    main_like = [b for b in blocks if b['w'] >= 0.72 * M]
+    if not main_like:
+        return None, 0
+    hmax = max(b['h'] for b in main_like)
+    tall_main = [b for b in main_like if b['h'] >= 0.5 * hmax]
+    top_y = min(b['ymin'] for b in tall_main) if tall_main else min(b['ymin'] for b in main_like)
+    return top_y, len(main_like)
+
+
+def classify_page(blocks, W, side, Mvol, top_vol=None):
+    """1頁分のブロックを分類する。side は 'r' / 'l'。top_vol は冊の通常の本文上端（None なら使わない）。"""
     M = estimate_M(blocks, Mvol)
     main_like = [b for b in blocks if b['w'] >= 0.72 * M]
     if main_like:
@@ -148,9 +167,14 @@ def classify_page(blocks, W, side, Mvol):
         hmax = max(b['h'] for b in main_like)
         tall_main = [b for b in main_like if b['h'] >= 0.5 * hmax]
         top_y = min(b['ymin'] for b in tall_main) if tall_main else min(b['ymin'] for b in main_like)
+        top_page = top_y
+        # 上段が短い行だけの頁では、頁の本文上端が下段の頭になる。冊の通常の上端より大きく低いときは、冊の上端を使う
+        if top_vol is not None and top_y > top_vol + TOP_SHIFT * M:
+            top_y = top_vol
     else:
         left_edge = right_edge = None
         top_y = None
+        top_page = None
     out = []
     for b in blocks:
         t = b['text'].strip()
@@ -179,6 +203,10 @@ def classify_page(blocks, W, side, Mvol):
                 cat = 'pagenum' if NUM_RE.match(t) else 'hashira'
             elif top_y is not None and b['ymax'] <= top_y + 0.25 * M and b['yc'] < top_y:
                 cat = 'headnote'
+            elif (top_y is not None and top_y != top_page and ARABIC_RE.match(t)
+                  and b['ymax'] <= top_y + TOP_NUM_ZONE * M
+                  and b['ymax'] <= top_page + 0.25 * M and b['yc'] < top_page):
+                cat = 'headnote'      # 頁の上の算用数字（冊内の頁）。頁が下にずれていても本文に入れない
             elif w >= 0.72 * M:
                 cat = 'main'
             elif w < 0.6 * M:
@@ -320,7 +348,7 @@ def group_headnotes(hn, M):
     return notes
 
 
-def process_frame(path, Wvol, Mvol, prior=None):
+def process_frame(path, Wvol, Mvol, prior=None, top_vol=None):
     blocks = load_frame(path)
     result = {'file': os.path.basename(path), 'pages': {}}
     if not blocks:
@@ -335,7 +363,7 @@ def process_frame(path, Wvol, Mvol, prior=None):
     result['split'] = split
     for side in ('r', 'l'):
         pb = [b for b in blocks if (b['xc'] >= split) == (side == 'r')]
-        cls, M = classify_page(pb, W, side, Mvol)
+        cls, M = classify_page(pb, W, side, Mvol, top_vol)
         lines, nband, ysplit, method = order_page(cls, M, prior)
         hashira = [b['text'].strip() for b in sorted(cls, key=lambda b: b['ymin']) if b['cat'] == 'hashira']
         pagenum = [b['text'].strip() for b in cls if b['cat'] == 'pagenum']
@@ -365,15 +393,33 @@ def volume_params(json_files):
     return Wvol, Mvol
 
 
+def volume_top(json_files, Wvol, Mvol):
+    """冊の通常の本文上端：本文幅のブロックが TOP_MIN_BLOCKS 以上ある頁の、本文上端の中央値。該当の頁がなければ None。"""
+    tops = []
+    for p in json_files:
+        blocks = load_frame(p)
+        if not blocks:
+            continue
+        W = max(max(b['xmax'] for b in blocks), 0.9 * Wvol)
+        split = find_split(blocks, W, Mvol)
+        for side in ('r', 'l'):
+            pb = [b for b in blocks if (b['xc'] >= split) == (side == 'r')]
+            top_y, n_main_like = page_top(pb, estimate_M(pb, Mvol))
+            if n_main_like >= TOP_MIN_BLOCKS:
+                tops.append(top_y)
+    return statistics.median(tops) if tops else None
+
+
 def process_volume(pid_dir):
     pid = os.path.basename(pid_dir.rstrip('/'))
     files = sorted(f for f in os.listdir(pid_dir) if re.fullmatch(pid + r'_\d{7}\.json', f))
     paths = [os.path.join(pid_dir, f) for f in files]
     Wvol, Mvol = volume_params(paths)
+    top_vol = volume_top(paths, Wvol, Mvol)
     # 1回目：段境を検出できた頁から冊全体の段境の中央値（prior）を求める
     ys = []
     for p in paths:
-        r = process_frame(p, Wvol, Mvol)
+        r = process_frame(p, Wvol, Mvol, None, top_vol)
         for side in ('r', 'l'):
             y = r['pages'][side].get('ysplit')
             if y is not None:
@@ -381,10 +427,10 @@ def process_volume(pid_dir):
     prior = statistics.median(ys) if len(ys) >= 10 else None
     frames = []
     for p in paths:
-        r = process_frame(p, Wvol, Mvol, prior)
+        r = process_frame(p, Wvol, Mvol, prior, top_vol)
         r['koma'] = int(re.search(r'_(\d{7})\.json$', p).group(1))
         frames.append(r)
-    return {'pid': pid, 'Wvol': Wvol, 'Mvol': Mvol, 'band_prior': prior, 'frames': frames}
+    return {'pid': pid, 'Wvol': Wvol, 'Mvol': Mvol, 'band_prior': prior, 'top_vol': top_vol, 'frames': frames}
 
 
 def write_band_notes(res, path):
