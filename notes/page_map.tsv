@@ -56182,13 +56182,13 @@ pid	vol	koma	side	page	work_ids	hashira	pagenum	band_method
 952825	v121	195	r	376	v121_013	東大寺雜集錄卷十二	二六二	detected
 952825	v121	195	l	377	v121_013			detected
 952825	v121	196	r	378	v121_013	東大寺雜集錄卷十二		detected
-952825	v121	196	l	379	v121_013			detected
-952825	v121	197	r	380	v121_013	東大寺雜集錄		detected
-952825	v121	197	l	381	v121_013			detected
-952825	v121	198	r	382	v121_013	東大寺雜集錄	二六八	detected
-952825	v121	198	l	383	v121_013	東大寺雜集錄		detected
-952825	v121	199	r	384	v121_013	東大寺雜集錄		detected
-952825	v121	199	l	385	v121_013			prior
+952825	v121	196	l	379	v121_013 v121_025			detected
+952825	v121	197	r	380	v121_025	東大寺雜集錄		detected
+952825	v121	197	l	381	v121_025			detected
+952825	v121	198	r	382	v121_025	東大寺雜集錄	二六八	detected
+952825	v121	198	l	383	v121_025	東大寺雜集錄		detected
+952825	v121	199	r	384	v121_025	東大寺雜集錄		detected
+952825	v121	199	l	385	v121_025			prior
 952825	v121	200	r	386	v121_025			detected
 952825	v121	200	l	387	v121_025			detected
 952825	v121	201	r	388	v121_025	東大寺精集綠		detected
