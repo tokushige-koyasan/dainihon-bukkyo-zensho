@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-build_texts_dnbz.py v0.9（2026-12-11）— 『大日本仏教全書』用の組立スクリプト
+build_texts_dnbz.py v0.10（2026-12-12）— 『大日本仏教全書』用の組立スクリプト
 restore_reading_order_dnbz.py の出力（work/<pid>.json）と IIIF Manifest（manifests/<pid>.json）から、
 texts/（文献単位、頁マーカー付き）・catalog 行・notes を生成する。
 
@@ -27,6 +27,11 @@ texts/（文献単位、頁マーカー付き）・catalog 行・notes を生成
   catalog の author_as_printed は、同じフォルダの author_as_printed.tsv（底本の画像で確かめた撰者の表。列：id, source, value,
   catalog_value, ndl_pid, koma, position, checked_on, ocr, ocr_text, note）の catalog_value の欄の値を、id の一致する行に入れる
   （欄が空の行と、表に無い id は空欄のまま。表が無ければ全行が空欄）。v0.9 で加えた処理で、texts/・notes/ とほかの列は v0.8 と変わらない。
+  同一頁に複数文献がある頁の切れ目は、同じフォルダの same_page_cuts.tsv（列：pid, koma_side, title, first_line, nth, note）で
+  指定できる（その頁で、文献 title の最初の行を、行の文字列 first_line の nth 回目の出現とする）。指定のある文献は見出し行の
+  検出を行わず、頁マーカーに「同頁別文献あり(指定の行で分割)」と記す。表に行の無い頁は、これまでどおり見出し行で切る。
+  同じフォルダの id_changes.tsv（版の間で id の指す範囲が変わった文献の、新旧の対応表）は、あれば、そのまま
+  notes/id_changes.tsv に書き出す。どちらも v0.10 で加えた処理で、表に行の無い冊の出力は v0.9 と変わらない。
 
 方式（統括文書 sagyo_tokatsu_dnbz v1 第2・5章）
   - 文献の一次典拠＝Manifest の structures（label「文献名/開始p〜終了p」、canvases[0]＝開始コマ）
@@ -186,6 +191,30 @@ def load_authors(pidtable_path):
                 if r['catalog_value']:
                     au[r['id'].strip()] = r['catalog_value']
     return au
+
+
+CUTS = {}   # pid → {koma_side → {title → (first_line, nth)}}（main で same_page_cuts.tsv から読む）
+
+
+def load_cuts(pidtable_path):
+    path = os.path.join(os.path.dirname(os.path.abspath(pidtable_path)), 'same_page_cuts.tsv')
+    cu = {}
+    if os.path.exists(path):
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            for r in csv.DictReader(f, delimiter='\t', quoting=csv.QUOTE_NONE):
+                cu.setdefault(r['pid'].strip(), {}).setdefault(r['koma_side'].strip(), {})[r['title']] = (r['first_line'], int(r['nth'] or 1))
+    return cu
+
+
+def nth_line(lines, first_line, nth):
+    """lines のうち、文字列が first_line と同じ行の nth 回目の index。なければ None。"""
+    n = 0
+    for i, l in enumerate(lines):
+        if l == first_line:
+            n += 1
+            if n == nth:
+                return i
+    return None
 
 
 def duplicate_candidates(pid, vcode, frames, notes):
@@ -399,10 +428,20 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, ove
             work_pages[here[0]].append((koma, side, tp, lines, p, ''))
             continue
         # 同一頁に複数文献：先頭の文献以外について見出し行を探す
+        spec = CUTS.get(pid, {}).get('%d%s' % (koma, side), {})
+        by_table = False
         cut = [0]
         ok = True
         for i in here[1:]:
-            h = find_heading(lines, works[i]['title'])
+            h = None
+            if works[i]['title'] in spec:
+                h = nth_line(lines, *spec[works[i]['title']])
+                if h is None:
+                    notes['gigi'].append((pid, vcode, '%d%s' % (koma, side), 'same_page_cuts：文献「%s」の最初の行の指定がこの頁に見つからない（見出し行の検出に戻した）' % works[i]['title']))
+                else:
+                    by_table = True
+            if h is None:
+                h = find_heading(lines, works[i]['title'])
             if h is None or h < cut[-1]:
                 ok = False
                 break
@@ -410,9 +449,9 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, ove
         if ok and len(cut) == len(here):
             cut.append(len(lines))
             for j, i in enumerate(here):
-                work_pages[i].append((koma, side, tp, lines[cut[j]:cut[j + 1]], p, 'split'))
+                work_pages[i].append((koma, side, tp, lines[cut[j]:cut[j + 1]], p, 'cut' if by_table else 'split'))
             notes['same_page'].append((pid, vcode, '%d%s' % (koma, side), tp,
-                                       '／'.join(works[i]['title'] for i in here), '見出し行で分割'))
+                                       '／'.join(works[i]['title'] for i in here), '指定の行で分割（same_page_cuts.tsv）' if by_table else '見出し行で分割'))
         else:
             for i in here:
                 work_pages[i].append((koma, side, tp, lines, p, 'dup'))
@@ -466,6 +505,9 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, ove
             elif flag == 'split':
                 marker += ' 同頁別文献あり(見出しで分割)'
                 shared = shared or 'split'
+            elif flag == 'cut':
+                marker += ' 同頁別文献あり(指定の行で分割)'
+                shared = shared or 'cut'
             elif flag == 'orphan':
                 marker += ' Manifest範囲外(隣接文献に付与)'
             if koma in dups:
@@ -479,7 +521,7 @@ def build_volume(pid, pidrow, workdir, manidir, outdir, catalog_rows, notes, ove
             if p.get('band_method') == 'check':
                 check += 1
             if not lines:
-                out.append('〔本文なし（NDLOCR出力なし）〕')
+                out.append('〔この頁に、この文献の行なし（分割の指定による）〕' if flag == 'cut' else '〔本文なし（NDLOCR出力なし）〕')
             for l in lines:
                 out.append(l)
                 n_lines += 1
@@ -682,6 +724,7 @@ def main():
     manual = load_manual_notes(pidtable)
     movs = load_manifest_overrides(pidtable)
     AUTHORS.update(load_authors(pidtable))
+    CUTS.update(load_cuts(pidtable))
     notes = defaultdict(list)
     catalog_rows = []
     for pid in pids:
@@ -721,6 +764,13 @@ def main():
             f.write('\t'.join(cols) + '\n')
             for row in keep + [[str(x) for x in t] for t in notes[key]]:
                 f.write('\t'.join(row) + '\n')
+    # 新旧の id の対応表（入力の表を、そのまま notes/ に書き出す）
+    ipath = os.path.join(os.path.dirname(os.path.abspath(pidtable)), 'id_changes.tsv')
+    if os.path.exists(ipath):
+        with open(ipath, encoding='utf-8', newline='') as f:
+            idc = f.read()
+        with open(os.path.join(ndir, 'id_changes.tsv'), 'w', encoding='utf-8', newline='') as f:
+            f.write(idc)
     print('catalog rows', len(rows))
 
 
